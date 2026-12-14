@@ -2,10 +2,13 @@ __id__ = "mute_master"
 __name__ = "Mute Master"
 __description__ = "Глобальное отключение/включение **всех** уведомлений одним переключателем.\n\nСохраняет ваши текущие настройки и восстанавливает их при выключении.\n\nНе требует фоновой работы."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/7"
 
+import json
+import threading
+import time
 from typing import Any, Dict, List
 
 from org.telegram.messenger import (
@@ -113,12 +116,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -143,19 +161,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -178,30 +205,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -257,7 +288,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -320,25 +351,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -419,26 +432,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -452,7 +447,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -467,7 +463,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -482,11 +478,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -494,7 +491,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -506,7 +502,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -547,7 +546,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -605,6 +604,8 @@ class MuteMasterPlugin(BasePlugin):
             self._author_helper.on_event(event_type)
 
     def on_plugin_load(self):
+        self._unloaded = False
+        self._op_gen = 0
         self._author_helper = AuthorChannelHelper(self, icon_sticker="MaxExteraPluginsStickers/7")
         self._author_helper.on_load()
         muted = self.get_setting("mute_all", False)
@@ -614,12 +615,14 @@ class MuteMasterPlugin(BasePlugin):
             self._add_drawer_button()
 
     def on_plugin_unload(self):
+        self._unloaded = True
+        self._op_gen = getattr(self, "_op_gen", 0) + 1
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
-        muted = self.get_setting("mute_all", False)
-        if muted:
-            self._restore_from_backup()
-            self.set_setting("mute_all", False)
+        try:
+            self.remove_menu_item(DRAWER_ITEM_ID)
+        except Exception:
+            pass
 
     def create_settings(self):
         try:
@@ -650,7 +653,7 @@ class MuteMasterPlugin(BasePlugin):
                 text="В боковом меню",
                 default=False,
                 subtext="Кнопка быстрого переключения",
-                icon="msg_menu",
+                icon="msg_list",
                 on_change=self._on_drawer_toggle,
             ),
         ]
@@ -693,132 +696,235 @@ class MuteMasterPlugin(BasePlugin):
             self._restore_from_backup()
         self._update_drawer_button()
 
-    def _get_prefs(self):
-        return MessagesController.getNotificationsSettings(UserConfig.selectedAccount)
+    def _get_prefs(self, account=None):
+        acc = int(UserConfig.selectedAccount) if account is None else int(account)
+        return MessagesController.getNotificationsSettings(acc)
 
-    def _get_controller(self):
-        return NotificationsController.getInstance(UserConfig.selectedAccount)
+    def _get_controller(self, account=None):
+        acc = int(UserConfig.selectedAccount) if account is None else int(account)
+        return NotificationsController.getInstance(acc)
 
-    def _scan_exception_ids(self, prefs):
+    def _scan_exception_entries(self, prefs):
         result = []
         try:
             keys = prefs.getAll().keySet().toArray()
             for i in range(len(keys)):
                 k = str(keys[i])
                 if k.startswith("notify2_"):
-                    did = k[8:]
-                    if did and "_" not in did:
-                        result.append(did)
+                    suffix = k[8:]
+                    if not suffix:
+                        continue
+                    parts = suffix.split("_")
+                    try:
+                        if len(parts) == 1:
+                            result.append((suffix, int(parts[0]), 0))
+                        elif len(parts) == 2:
+                            result.append((suffix, int(parts[0]), int(parts[1])))
+                    except Exception:
+                        pass
         except Exception:
             pass
         return result
 
+    def _start_worker(self, fn):
+        gen = getattr(self, "_op_gen", 0) + 1
+        self._op_gen = gen
+        account = int(UserConfig.selectedAccount)
+        t = threading.Thread(target=fn, args=(account, gen), daemon=True)
+        t.start()
+
+    def _is_cancelled(self, gen):
+        return getattr(self, "_unloaded", False) or getattr(self, "_op_gen", 0) != gen
+
     def _save_backup_and_mute(self):
-        def do_work():
+        def worker(account, gen):
             try:
-                prefs = self._get_prefs()
-                controller = self._get_controller()
-                account = UserConfig.selectedAccount
+                if self._is_cancelled(gen):
+                    return
+                prefs = self._get_prefs(account)
+                controller = self._get_controller(account)
 
-                for notify_type, sp_key in SP_KEYS.items():
-                    self.set_setting(BACKUP_PREFIX + sp_key, int(prefs.getInt(sp_key, 0)))
+                global_bk = {}
+                for _, sp_key in SP_KEYS.items():
+                    global_bk[sp_key] = int(prefs.getInt(sp_key, 0))
 
-                dialog_ids = self._scan_exception_ids(prefs)
-                self.set_setting(BACKUP_PREFIX + "exc_ids", "|".join(dialog_ids))
+                entries = self._scan_exception_entries(prefs)
+                dialogs_bk = []
+                for suffix, did, tid in entries:
+                    item = {"k": suffix, "d": did, "t": tid}
+                    if prefs.contains("notify2_" + suffix):
+                        item["n2"] = int(prefs.getInt("notify2_" + suffix, 0))
+                    if prefs.contains("notifyuntil_" + suffix):
+                        item["nu"] = int(prefs.getInt("notifyuntil_" + suffix, 0))
+                    if prefs.contains("custom_" + suffix):
+                        item["cu"] = bool(prefs.getBoolean("custom_" + suffix, False))
+                    dialogs_bk.append(item)
 
-                for did_str in dialog_ids:
-                    if prefs.contains("notify2_" + did_str):
-                        self.set_setting(BACKUP_PREFIX + "n2_" + did_str, int(prefs.getInt("notify2_" + did_str, 0)))
-                    if prefs.contains("notifyuntil_" + did_str):
-                        self.set_setting(BACKUP_PREFIX + "nu_" + did_str, int(prefs.getInt("notifyuntil_" + did_str, 0)))
-                    if prefs.contains("custom_" + did_str):
-                        self.set_setting(BACKUP_PREFIX + "cu_" + did_str, bool(prefs.getBoolean("custom_" + did_str, False)))
-
+                bk_payload = json.dumps({"global": global_bk, "dialogs": dialogs_bk})
+                self.set_setting(f"bk_data_{account}", bk_payload)
                 self.set_setting("has_backup", True)
 
-                for did_str in dialog_ids:
+                for notify_type in (TYPE_PRIVATE, TYPE_GROUP, TYPE_CHANNEL):
+                    if self._is_cancelled(gen):
+                        return
                     try:
-                        controller.clearDialogNotificationsSettings(int(did_str), 0)
+                        controller.setGlobalNotificationsEnabled(notify_type, MUTE_FOREVER)
                     except Exception:
                         pass
 
-                for notify_type in (TYPE_PRIVATE, TYPE_GROUP, TYPE_CHANNEL):
-                    controller.setGlobalNotificationsEnabled(notify_type, MUTE_FOREVER)
+                for idx, (_, did, tid) in enumerate(entries):
+                    if self._is_cancelled(gen):
+                        return
+                    try:
+                        controller.clearDialogNotificationsSettings(did, tid)
+                    except Exception:
+                        pass
+                    if (idx + 1) % 10 == 0:
+                        time.sleep(0.08)
 
             except Exception:
                 pass
 
-        run_on_ui_thread(do_work)
+        self._start_worker(worker)
+
+    def _load_backup_data(self, account):
+        raw = self.get_setting(f"bk_data_{account}", None)
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        if not self.get_setting("has_backup", False):
+            return None
+        global_bk = {}
+        for _, sp_key in SP_KEYS.items():
+            global_bk[sp_key] = int(self.get_setting(BACKUP_PREFIX + sp_key, 0))
+        dialogs_bk = []
+        ids_str = self.get_setting(BACKUP_PREFIX + "exc_ids", "")
+        if ids_str:
+            for did_str in ids_str.split("|"):
+                if not did_str:
+                    continue
+                try:
+                    did = int(did_str)
+                except Exception:
+                    continue
+                item = {"k": did_str, "d": did, "t": 0}
+                n2 = self.get_setting(BACKUP_PREFIX + "n2_" + did_str, None)
+                if n2 is not None:
+                    item["n2"] = int(n2)
+                nu = self.get_setting(BACKUP_PREFIX + "nu_" + did_str, None)
+                if nu is not None:
+                    item["nu"] = int(nu)
+                cu = self.get_setting(BACKUP_PREFIX + "cu_" + did_str, None)
+                if cu is not None:
+                    item["cu"] = bool(cu)
+                dialogs_bk.append(item)
+        return {"global": global_bk, "dialogs": dialogs_bk}
 
     def _restore_from_backup(self):
-        def do_work():
+        def worker(account, gen):
             try:
-                if not self.get_setting("has_backup", False):
+                if self._is_cancelled(gen):
+                    return
+                backup = self._load_backup_data(account)
+                if not backup:
                     return
 
-                prefs = self._get_prefs()
-                controller = self._get_controller()
-                account = UserConfig.selectedAccount
+                prefs = self._get_prefs(account)
+                controller = self._get_controller(account)
+                global_bk = backup.get("global", {})
 
                 for notify_type, sp_key in SP_KEYS.items():
-                    saved = self.get_setting(BACKUP_PREFIX + sp_key, 0)
-                    controller.setGlobalNotificationsEnabled(notify_type, int(saved))
+                    if self._is_cancelled(gen):
+                        return
+                    try:
+                        saved = int(global_bk.get(sp_key, 0))
+                        controller.setGlobalNotificationsEnabled(notify_type, saved)
+                    except Exception:
+                        pass
 
-                ids_str = self.get_setting(BACKUP_PREFIX + "exc_ids", "")
-                if not ids_str:
+                dialogs_bk = backup.get("dialogs", [])
+                if not dialogs_bk:
                     return
 
-                for did_str in ids_str.split("|"):
-                    if not did_str:
-                        continue
+                custom_suffixes = []
+                current_time = None
+
+                for idx, item in enumerate(dialogs_bk):
+                    if self._is_cancelled(gen):
+                        return
                     try:
-                        did_long = int(did_str)
-                        n2 = self.get_setting(BACKUP_PREFIX + "n2_" + did_str, None)
-                        if n2 is None:
-                            continue
-                        n2 = int(n2)
+                        did_long = int(item["d"])
+                        tid_long = int(item.get("t", 0))
+                        suffix = str(item.get("k", did_long))
+                        n2 = item.get("n2", None)
+                        if n2 is not None:
+                            n2 = int(n2)
+                            if n2 == 0:
+                                controller.muteDialog(did_long, tid_long, False)
+                            elif n2 == 2:
+                                controller.muteDialog(did_long, tid_long, True)
+                            elif n2 == 3:
+                                nu = item.get("nu", None)
+                                if nu is not None:
+                                    if current_time is None:
+                                        current_time = ConnectionsManager.getInstance(account).getCurrentTime()
+                                    remaining = int(nu) - current_time
+                                    if remaining > 0:
+                                        controller.muteUntil(did_long, tid_long, remaining)
 
-                        if n2 == 0:
-                            controller.muteDialog(did_long, 0, False)
-                        elif n2 == 2:
-                            controller.muteDialog(did_long, 0, True)
-                        elif n2 == 3:
-                            nu = self.get_setting(BACKUP_PREFIX + "nu_" + did_str, None)
-                            if nu is not None:
-                                current_time = ConnectionsManager.getInstance(account).getCurrentTime()
-                                remaining = int(nu) - current_time
-                                if remaining > 0:
-                                    controller.muteUntil(did_long, 0, remaining)
+                        if item.get("cu"):
+                            custom_suffixes.append(suffix)
+                    except Exception:
+                        pass
+                    if (idx + 1) % 10 == 0:
+                        time.sleep(0.08)
 
-                        cu = self.get_setting(BACKUP_PREFIX + "cu_" + did_str, None)
-                        if cu is not None and bool(cu):
-                            prefs.edit().putBoolean("custom_" + did_str, True).commit()
-
+                if custom_suffixes and not self._is_cancelled(gen):
+                    try:
+                        editor = prefs.edit()
+                        for suffix in custom_suffixes:
+                            editor.putBoolean("custom_" + suffix, True)
+                        editor.apply()
                     except Exception:
                         pass
 
             except Exception:
                 pass
 
-        run_on_ui_thread(do_work)
+        self._start_worker(worker)
 
     def _enforce_mute(self):
-        def do_work():
+        def worker(account, gen):
             try:
-                prefs = self._get_prefs()
-                controller = self._get_controller()
+                if self._is_cancelled(gen):
+                    return
+                prefs = self._get_prefs(account)
+                controller = self._get_controller(account)
 
                 for notify_type in (TYPE_PRIVATE, TYPE_GROUP, TYPE_CHANNEL):
-                    controller.setGlobalNotificationsEnabled(notify_type, MUTE_FOREVER)
-
-                dialog_ids = self._scan_exception_ids(prefs)
-                for did_str in dialog_ids:
+                    if self._is_cancelled(gen):
+                        return
                     try:
-                        controller.clearDialogNotificationsSettings(int(did_str), 0)
+                        controller.setGlobalNotificationsEnabled(notify_type, MUTE_FOREVER)
                     except Exception:
                         pass
+
+                entries = self._scan_exception_entries(prefs)
+                for idx, (_, did, tid) in enumerate(entries):
+                    if self._is_cancelled(gen):
+                        return
+                    try:
+                        controller.clearDialogNotificationsSettings(did, tid)
+                    except Exception:
+                        pass
+                    if (idx + 1) % 10 == 0:
+                        time.sleep(0.08)
 
             except Exception:
                 pass
 
-        run_on_ui_thread(do_work)
+        self._start_worker(worker)
